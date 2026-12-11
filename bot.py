@@ -4,12 +4,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Depends, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from core import inspect_file, parse_hashes, MAX_BYTES
+from ios_mode import issue_link, valid_link, profile_bytes
 
 ROOT = Path(__file__).parent
 TOKEN = os.getenv('BOT_TOKEN', '')
+SUPERVISED_ENABLED = os.getenv('ENABLE_SUPERVISED_PROFILE', '') == '1'
 KNOWN = parse_hashes(os.getenv('KNOWN_SHA256',''))
 ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip()}
 SCHEMA = '''CREATE TABLE IF NOT EXISTS mini_checks (
@@ -72,7 +74,7 @@ async def index(): return FileResponse(ROOT/'index.html')
 @app.get('/health')
 async def health(): return {'ok':True}
 @app.get('/api/me')
-async def me(uid: int=Depends(user)): return {'admin':uid in ADMIN_IDS,'telegram_id':uid}
+async def me(uid: int=Depends(user)): return {'admin':uid in ADMIN_IDS,'telegram_id':uid,'supervised_enabled':SUPERVISED_ENABLED and uid in ADMIN_IDS}
 
 @app.post('/api/check')
 async def create(request:Request, platform:str=Form(...), consent:str=Form(...), file:UploadFile|None=File(None), uid:int=Depends(user)):
@@ -110,3 +112,25 @@ async def review(body:Review,request:Request,uid:int=Depends(admin)):
     row=await request.app.state.pool.fetchrow('UPDATE mini_checks SET status=$2,reviewed_at=now() WHERE code=$1 RETURNING *',valid_code(body.code),body.status)
     if not row: raise HTTPException(404,'Проверка не найдена')
     return dict(row)
+
+@app.get('/ios')
+async def ios_instructions():
+    return FileResponse(ROOT/'ios.html')
+
+@app.post('/api/admin/profile-link')
+async def profile_link(uid:int=Depends(admin)):
+    if not SUPERVISED_ENABLED:
+        raise HTTPException(403,'Режим турнирных устройств отключён.')
+    return {'path':'/ios/supervised?ticket='+issue_link(TOKEN),'expires_in':600}
+
+@app.get('/ios/supervised')
+async def supervised_page(ticket:str=''):
+    if not SUPERVISED_ENABLED or not valid_link(ticket,TOKEN):
+        raise HTTPException(403,'Ссылка недействительна или истекла.')
+    return FileResponse(ROOT/'supervised.html')
+
+@app.get('/ios/supervised/profile.mobileconfig')
+async def download_profile(ticket:str='', consent:str=''):
+    if not SUPERVISED_ENABLED or not valid_link(ticket,TOKEN) or consent!='yes':
+        raise HTTPException(403,'Требуется действующая ссылка и согласие.')
+    return Response(profile_bytes(),media_type='application/x-apple-aspen-config',headers={'Content-Disposition':'attachment; filename="RE9INE-tournament.mobileconfig"'})
