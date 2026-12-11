@@ -7,10 +7,6 @@ MAX_BYTES = 1024 * 1024
 EXTENSIONS = {'.cfg', '.ini', '.txt', '.json'}
 
 
-def valid_uid(value: str) -> bool:
-    return re.fullmatch(r'[0-9]{5,20}', value) is not None
-
-
 def parse_hashes(value: str) -> set[str]:
     hashes = {part.strip().lower() for part in value.split(',') if part.strip()}
     if any(not re.fullmatch(r'[0-9a-f]{64}', h) for h in hashes):
