@@ -6,7 +6,11 @@ from urllib.parse import parse_qsl
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Depends, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from core import inspect_file, parse_hashes, MAX_BYTES
+from core import parse_hashes
+from analyzer import analyze_file, MAX_BYTES
+from starlette.concurrency import run_in_threadpool
+import asyncio
+ANALYSIS_SLOTS = asyncio.Semaphore(2)
 from ios_mode import issue_link, valid_link, profile_bytes
 
 ROOT = Path(__file__).parent
@@ -52,6 +56,7 @@ async def lifespan(app):
     app.state.pool=await asyncpg.create_pool(dsn,min_size=1,max_size=5)
     try:
         await app.state.pool.execute(SCHEMA)
+        await app.state.pool.execute("ALTER TABLE mini_checks ADD COLUMN IF NOT EXISTS analysis JSONB")
         yield
     finally: await app.state.pool.close()
 
@@ -72,23 +77,24 @@ async def headers(request: Request, call_next):
 @app.get('/')
 async def index(): return FileResponse(ROOT/'index.html')
 @app.get('/health')
-async def health(): return {'ok':True}
+async def health(): return {'ok':True,'version':'0.5'}
 @app.get('/api/me')
 async def me(uid: int=Depends(user)): return {'admin':uid in ADMIN_IDS,'telegram_id':uid,'supervised_enabled':SUPERVISED_ENABLED and uid in ADMIN_IDS}
 
 @app.post('/api/check')
 async def create(request:Request, platform:str=Form(...), consent:str=Form(...), file:UploadFile|None=File(None), uid:int=Depends(user)):
     if platform not in ('iOS','Android') or consent!='yes': raise HTTPException(400,'Выберите платформу и подтвердите согласие.')
-    ext=size=digest=match=None
-    if file is not None:
-        data=await file.read(MAX_BYTES+1)
-        await file.close()
-        try: ext,digest,match=inspect_file(file.filename or '',data,KNOWN)
+    if file is None: raise HTTPException(400,'Выберите файл для анализа.')
+    async with ANALYSIS_SLOTS:
+        try:
+            data=await file.read(MAX_BYTES+1)
+            ext,digest,match,analysis=await run_in_threadpool(analyze_file,file.filename or '',data,KNOWN)
+            size=len(data)
         except ValueError as e: raise HTTPException(400,str(e))
-        size=len(data)
+        finally: await file.close()
     code=secrets.token_hex(16)
-    row=await request.app.state.pool.fetchrow('''INSERT INTO mini_checks(code,platform,file_ext,file_size,sha256,hash_match,known_count)
-       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *''',code,platform,ext,size,digest,match,len(KNOWN))
+    row=await request.app.state.pool.fetchrow('''INSERT INTO mini_checks(code,platform,file_ext,file_size,sha256,hash_match,known_count,analysis)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING *''',code,platform,ext,size,digest,match,len(KNOWN),json.dumps(analysis,ensure_ascii=False))
     return dict(row)
 
 class Lookup(BaseModel): code:str
