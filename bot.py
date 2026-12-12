@@ -1,29 +1,17 @@
-"""RE9INE Mini App. No device scan; no player/account IDs stored."""
-import hashlib, hmac, json, os, re, secrets, time
-from contextlib import asynccontextmanager
+"""RE9INE v0.6: consented test on one organizer-owned iPhone."""
+import os, json, time, hmac, hashlib, secrets, re
 from pathlib import Path
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl
-from fastapi import FastAPI, Header, HTTPException, UploadFile, File, Form, Depends, Request
-from fastapi.responses import FileResponse, Response
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Header, HTTPException, Depends, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from core import parse_hashes
-from analyzer import analyze_file, MAX_BYTES
 from starlette.concurrency import run_in_threadpool
-import asyncio
-ANALYSIS_SLOTS = asyncio.Semaphore(2)
-from ios_mode import issue_link, valid_link, profile_bytes
-
-ROOT = Path(__file__).parent
-TOKEN = os.getenv('BOT_TOKEN', '')
-SUPERVISED_ENABLED = os.getenv('ENABLE_SUPERVISED_PROFILE', '') == '1'
-KNOWN = parse_hashes(os.getenv('KNOWN_SHA256',''))
-ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip()}
-SCHEMA = '''CREATE TABLE IF NOT EXISTS mini_checks (
- code TEXT PRIMARY KEY, platform TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
- file_ext TEXT, file_size INTEGER, sha256 TEXT, hash_match BOOLEAN, known_count INTEGER NOT NULL,
- created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_at TIMESTAMPTZ
-)'''
-
+import mdm
+ROOT=Path(__file__).parent
+TOKEN=os.getenv('BOT_TOKEN','')
+ADMIN_IDS={int(x.strip()) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip()}
 def validate_init(raw, token, now=None):
     if not raw or len(raw)>16000 or not token: raise ValueError('invalid init data')
     pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=40)
@@ -48,95 +36,84 @@ async def admin(uid: int = Depends(user)):
     if uid not in ADMIN_IDS: raise HTTPException(403,'Нет доступа')
     return uid
 
+
 @asynccontextmanager
 async def lifespan(app):
     import asyncpg
     if not TOKEN: raise RuntimeError('Set BOT_TOKEN')
-    dsn=os.environ['DATABASE_URL']
-    app.state.pool=await asyncpg.create_pool(dsn,min_size=1,max_size=5)
+    app.state.pool=await asyncpg.create_pool(os.environ['DATABASE_URL'],min_size=1,max_size=5)
     try:
-        await app.state.pool.execute(SCHEMA)
-        await app.state.pool.execute("ALTER TABLE mini_checks ADD COLUMN IF NOT EXISTS analysis JSONB")
+        await app.state.pool.execute("""CREATE TABLE IF NOT EXISTS mdm_checks_v06(
+        code text PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(),
+        status text NOT NULL DEFAULT 'pending', app_count int NOT NULL DEFAULT 0,
+        matches text[] NOT NULL DEFAULT '{}', last_poll timestamptz)""")
         yield
     finally: await app.state.pool.close()
-
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.middleware('http')
-async def headers(request: Request, call_next):
-    if request.url.path=='/api/check' and request.method=='POST':
-        length=request.headers.get('content-length')
-        if length is None or not length.isdecimal() or int(length)>MAX_BYTES+65536:
-            from fastapi.responses import JSONResponse
-            return JSONResponse({'detail':'Размер запроса превышен или не указан.'},status_code=413)
+async def headers(request:Request,call_next):
     response=await call_next(request)
     response.headers['Cache-Control']='no-store'
-    response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='no-referrer'
+    response.headers['X-Content-Type-Options']='nosniff'
     return response
-
 @app.get('/')
 async def index(): return FileResponse(ROOT/'index.html')
 @app.get('/health')
-async def health(): return {'ok':True,'version':'0.5'}
+async def health(): return {'ok':True,'version':'0.6-test'}
 @app.get('/api/me')
-async def me(uid: int=Depends(user)): return {'admin':uid in ADMIN_IDS,'telegram_id':uid,'supervised_enabled':SUPERVISED_ENABLED and uid in ADMIN_IDS}
-
-@app.post('/api/check')
-async def create(request:Request, platform:str=Form(...), consent:str=Form(...), file:UploadFile|None=File(None), uid:int=Depends(user)):
-    if platform not in ('iOS','Android') or consent!='yes': raise HTTPException(400,'Выберите платформу и подтвердите согласие.')
-    if file is None: raise HTTPException(400,'Выберите файл для анализа.')
-    async with ANALYSIS_SLOTS:
-        try:
-            data=await file.read(MAX_BYTES+1)
-            ext,digest,match,analysis=await run_in_threadpool(analyze_file,file.filename or '',data,KNOWN)
-            size=len(data)
-        except ValueError as e: raise HTTPException(400,str(e))
-        finally: await file.close()
-    code=secrets.token_hex(16)
-    row=await request.app.state.pool.fetchrow('''INSERT INTO mini_checks(code,platform,file_ext,file_size,sha256,hash_match,known_count,analysis)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING *''',code,platform,ext,size,digest,match,len(KNOWN),json.dumps(analysis,ensure_ascii=False))
-    return dict(row)
-
+async def me(uid:int=Depends(user)):
+    is_admin=uid in ADMIN_IDS
+    try: mdm.configuration(); configured=True
+    except mdm.MDMError: configured=False
+    return {'admin':is_admin,'telegram_id':uid,'configured':configured and is_admin,
+      'enrollment_url':mdm.enrollment_url() if is_admin else ''}
+class Consent(BaseModel): consent:bool
 class Lookup(BaseModel): code:str
-class Review(BaseModel): code:str; status:str
 
-def valid_code(code):
-    if not re.fullmatch('[a-f0-9]{32}',code): raise HTTPException(400,'Неверный код проверки')
+def code_ok(code):
+    if not re.fullmatch(r'[0-9a-f]{32}',code): raise HTTPException(400,'Неверный код')
     return code
+async def row_for(pool,code):
+    row=await pool.fetchrow('SELECT * FROM mdm_checks_v06 WHERE code=$1',code_ok(code))
+    if not row: raise HTTPException(404,'Проверка не найдена')
+    return row
 
-@app.post('/api/result')
+def report(row):
+    d=dict(row);d.pop('last_poll',None)
+    if d['status']=='pending' and (datetime.now(timezone.utc)-d['created_at']).total_seconds()>600:
+        d['status']='incomplete'
+    return d
+@app.post('/api/mdm/start')
+async def start(body:Consent,request:Request,uid:int=Depends(admin)):
+    if not body.consent: raise HTTPException(400,'Необходимо согласие и подтверждение принадлежности устройства')
+    pool=request.app.state.pool
+    # Limit starts globally; only one configured device is queried.
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock(6012026)')
+            if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM mdm_checks_v06 WHERE created_at>now()-interval '60 seconds')"):
+                raise HTTPException(429,'Повторная проверка доступна через минуту.')
+            code=secrets.token_hex(16)
+            row=await conn.fetchrow('INSERT INTO mdm_checks_v06(code) VALUES($1) RETURNING *',code)
+    try: await run_in_threadpool(mdm.refresh)
+    except mdm.MDMError as e:
+        await pool.execute("UPDATE mdm_checks_v06 SET status='incomplete' WHERE code=$1",code)
+        raise HTTPException(503,str(e))
+    return report(row)
+@app.post('/api/mdm/poll')
+async def poll(body:Lookup,request:Request,uid:int=Depends(admin)):
+    pool=request.app.state.pool;row=await row_for(pool,body.code)
+    if report(row)['status']!='pending': return report(row)
+    claimed=await pool.fetchval("UPDATE mdm_checks_v06 SET last_poll=now() WHERE code=$1 AND status='pending' AND (last_poll IS NULL OR last_poll<now()-interval '15 seconds') RETURNING code",body.code)
+    if not claimed: return report(row)
+    try:
+        rows=await run_in_threadpool(mdm.read_inventory)
+        status,count,matches=mdm.assess(rows,row['created_at'],mdm.denylist())
+    except mdm.MDMError: return report(row)
+    if status!='pending':
+        row=await pool.fetchrow('UPDATE mdm_checks_v06 SET status=$2,app_count=$3,matches=$4 WHERE code=$1 RETURNING *',body.code,status,count,matches)
+    return report(row)
+@app.post('/api/mdm/result')
 async def result(body:Lookup,request:Request,uid:int=Depends(user)):
-    row=await request.app.state.pool.fetchrow('SELECT * FROM mini_checks WHERE code=$1',valid_code(body.code))
-    if not row: raise HTTPException(404,'Проверка не найдена')
-    return dict(row)
-@app.get('/api/admin')
-async def queue(request:Request,uid:int=Depends(admin)):
-    return [dict(r) for r in await request.app.state.pool.fetch('SELECT * FROM mini_checks ORDER BY created_at DESC LIMIT 100')]
-@app.post('/api/admin/review')
-async def review(body:Review,request:Request,uid:int=Depends(admin)):
-    if body.status not in ('reviewed','rejected'): raise HTTPException(400,'Неизвестный статус')
-    row=await request.app.state.pool.fetchrow('UPDATE mini_checks SET status=$2,reviewed_at=now() WHERE code=$1 RETURNING *',valid_code(body.code),body.status)
-    if not row: raise HTTPException(404,'Проверка не найдена')
-    return dict(row)
-
-@app.get('/ios')
-async def ios_instructions():
-    return FileResponse(ROOT/'ios.html')
-
-@app.post('/api/admin/profile-link')
-async def profile_link(uid:int=Depends(admin)):
-    if not SUPERVISED_ENABLED:
-        raise HTTPException(403,'Режим турнирных устройств отключён.')
-    return {'path':'/ios/supervised?ticket='+issue_link(TOKEN),'expires_in':600}
-
-@app.get('/ios/supervised')
-async def supervised_page(ticket:str=''):
-    if not SUPERVISED_ENABLED or not valid_link(ticket,TOKEN):
-        raise HTTPException(403,'Ссылка недействительна или истекла.')
-    return FileResponse(ROOT/'supervised.html')
-
-@app.get('/ios/supervised/profile.mobileconfig')
-async def download_profile(ticket:str='', consent:str=''):
-    if not SUPERVISED_ENABLED or not valid_link(ticket,TOKEN) or consent!='yes':
-        raise HTTPException(403,'Требуется действующая ссылка и согласие.')
-    return Response(profile_bytes(),media_type='application/x-apple-aspen-config',headers={'Content-Disposition':'attachment; filename="RE9INE-tournament.mobileconfig"'})
+    return report(await row_for(request.app.state.pool,body.code))
